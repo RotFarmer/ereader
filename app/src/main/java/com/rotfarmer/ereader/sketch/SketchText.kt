@@ -21,6 +21,13 @@ object SketchText {
     const val DEFAULT_SIZE = 0.021f
     /** Largest text a box can be scaled to by its corner (a big heading). */
     const val MAX_SIZE = 0.15f
+    /** Text shrinks to fit the page down to this (about 6.5 pt); longer text continues on the next page. */
+    const val MIN_FIT = 0.011f
+    /** Space kept below text at the bottom of the page. */
+    private const val BOTTOM_GAP = 0.03f
+
+    /** Height available, in page units, to text whose box starts at [y]. */
+    fun room(y: Float) = (SketchFile.ASPECT - BOTTOM_GAP - y).coerceAtLeast(0.02f)
     /** Line spacing, the same on the page and while typing. */
     const val SPACING = 1.18f
 
@@ -42,6 +49,38 @@ object SketchText {
     /** Height, in page units, of [text] at [size] in a box [w] wide. */
     fun height(text: String, face: Typeface, size: Float, w: Float): Float =
         layout(text, face, size * REF, (w * REF).toInt(), INK).height / REF
+
+    /**
+     * The largest size up to [max] at which [text] fits a box [w] wide and [h] high, but not below
+     * [MIN_FIT] (rounded down to the thousandths a size is stored in).
+     */
+    fun fit(text: String, face: Typeface, w: Float, h: Float, max: Float): Float {
+        if (height(text, face, max, w) <= h) return max
+        var lo = MIN_FIT
+        var hi = max
+        if (height(text, face, lo, w) > h) return MIN_FIT
+        repeat(10) {
+            val mid = (lo + hi) / 2
+            if (height(text, face, mid, w) <= h) lo = mid else hi = mid
+        }
+        return kotlin.math.floor(lo * 1000f) / 1000f
+    }
+
+    /** True if [text] fits a box [w] by [h] at [size]. */
+    fun fits(text: String, face: Typeface, size: Float, w: Float, h: Float) = height(text, face, size, w) <= h + 0.0005f
+
+    /**
+     * Splits [text] into the whole lines that fit a box [w] by [h] at [size] and the rest, for text
+     * that continues on the next page. At least one line goes in the first part.
+     */
+    fun split(text: String, face: Typeface, size: Float, w: Float, h: Float): Pair<String, String> {
+        val l = layout(text, face, size * REF, (w * REF).toInt(), INK)
+        var last = 0
+        while (last + 1 < l.lineCount && l.getLineBottom(last + 1) <= h * REF) last++
+        val end = l.getLineEnd(last)
+        if (end >= text.length) return text to ""
+        return text.substring(0, end).trimEnd() to text.substring(end).trimStart()
+    }
 
     /** One size step up or down from [size]. */
     fun step(size: Float, up: Boolean): Float {

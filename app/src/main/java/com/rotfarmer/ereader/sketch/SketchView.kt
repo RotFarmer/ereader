@@ -325,16 +325,21 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val text = if (start.kind == SketchItem.TEXT) texts[start.asset] else null
         val face = textFace
         val next = if (dragMode == 2 && text != null && face != null) {
-            // Corner: the whole block scales, words and box together.
-            val k = ((start.w + dx) / start.w).coerceIn(SketchText.SIZES.first() * 0.7f / start.textSize, SketchText.MAX_SIZE / start.textSize)
-            val size = Math.round(start.textSize * k * 1000)
+            // Corner: the whole block scales, words and box together, but never past the bottom of the page.
+            val k = ((start.w + dx) / start.w).coerceIn(SketchText.MIN_FIT / start.textSize, SketchText.MAX_SIZE / start.textSize)
             val w = (start.w * k).coerceIn(0.05f, 1.5f)
-            start.copy(w = w, sourcePage = size, h = SketchText.height(text, face, size / 1000f, w))
+            val size = SketchText.fit(text, face, w, SketchText.room(start.y), start.textSize * k)
+            start.copy(w = w, sourcePage = Math.round(size * 1000), h = SketchText.height(text, face, size, w))
         } else if ((dragMode == 3 || dragMode == 4) && text != null && face != null) {
-            // Side: wider or narrower at the same size; the words re-wrap.
+            // Side: wider or narrower; the words re-wrap, shrinking only if they'd run off the page.
             val (x, w) = if (dragMode == 3) start.x to (start.w + dx).coerceIn(0.08f, 1.5f)
                 else (start.x + dx).coerceAtMost(start.x + start.w - 0.08f).let { nx -> nx to (start.x + start.w - nx) }
-            start.copy(x = x, w = w, h = SketchText.height(text, face, start.textSize, w))
+            val size = SketchText.fit(text, face, w, SketchText.room(start.y), start.textSize)
+            start.copy(x = x, w = w, sourcePage = Math.round(size * 1000), h = SketchText.height(text, face, size, w))
+        } else if (dragMode == 1 && start.kind == SketchItem.TEXT) {
+            // Text stays on the page.
+            val maxY = (SketchFile.ASPECT - 0.01f - start.h).coerceAtLeast(0f)
+            start.copy(x = (start.x + dx).coerceIn(-start.w + 0.05f, 0.95f), y = (start.y + dy).coerceIn(0f, maxY))
         } else if (dragMode == 2) {
             val w = (start.w + dx).coerceIn(0.05f, 3f)
             start.copy(w = w, h = w * start.h / start.w)
