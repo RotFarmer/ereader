@@ -37,6 +37,11 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         fun onItemSelected(item: SketchItem?)
         /** The selected picture was moved or resized. */
         fun onItemChanged(before: SketchItem, after: SketchItem)
+        /**
+         * A finger long-pressed an empty spot on the page ([x], [y] in page units; [screenX], [screenY]
+         * in pixels). [document] is the document page under it, if any.
+         */
+        fun onLongPressEmpty(x: Float, y: Float, screenX: Float, screenY: Float, document: SketchItem?)
     }
 
     var listener: Listener? = null
@@ -55,22 +60,31 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private var items: List<SketchItem> = emptyList()
     val pageItems: List<SketchItem> get() = items
     private val bitmaps = HashMap<Long, android.graphics.Bitmap>()
+    /** Words of the text boxes, by their stored file name, and the font they're drawn in. */
+    private var texts: Map<String, String> = emptyMap()
+    var textFace: android.graphics.Typeface? = null
     var selected: SketchItem? = null; private set
     private var dragMode = 0 // 1 move, 2 resize
     private var dragStart: SketchItem? = null
     private var pressCandidate: SketchItem? = null
+    private var pressDocument: SketchItem? = null
     private var pressConsumed = false
     private val longPress = Runnable {
-        val it = pressCandidate ?: return@Runnable
         // Only a deliberate, still finger: not a palm (pen near), not a pinch, not while the pen draws.
         if (!fActive || fIgnore || fMulti || (penPointer != -1 && !penIsFinger) || palmLikely()) return@Runnable
         if (penIsFinger) resetPen() // with finger drawing on, the held finger was not a stroke
         pressConsumed = true
         performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        val it = pressCandidate
+        if (it == null) {
+            // An empty spot: offer to paste or type text there.
+            listener?.onLongPressEmpty((fDownX - originX) / scale, (fDownY - originY) / scale, fDownX, fDownY, pressDocument)
+            return@Runnable
+        }
         select(it)
         listener?.onItemSelected(it)
-        // Pictures can be dragged straight away; document pages stay put (they're the page's background).
-        if (it.kind == SketchItem.PICTURE) { dragMode = 1; dragStart = it }
+        // Pictures and text can be dragged straight away; document pages stay put (they're the page's background).
+        if (it.kind != SketchItem.DOCUMENT) { dragMode = 1; dragStart = it }
     }
     /** Page width in pixels at normal zoom (for loading pictures at the right size). */
     val pageWidthPx: Float get() = if (fitW > 1f) fitW else resources.displayMetrics.widthPixels * 0.8f
@@ -137,6 +151,11 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         contentChanged()
     }
 
+    fun setTexts(map: Map<String, String>) {
+        texts = map
+        contentChanged()
+    }
+
     fun setItemBitmap(id: Long, bmp: android.graphics.Bitmap) {
         if (items.none { it.id == id }) return
         bitmaps[id] = bmp
@@ -179,7 +198,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
             nodeWidth = w
             node.setPosition(0, 0, ceil(w).toInt(), ceil(h).toInt())
             val rc = node.beginRecording()
-            try { SketchRender.drawPage(rc, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), items) { bitmaps[it.id] } }
+            try { SketchRender.drawPage(rc, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), items, { texts[it.asset] }, textFace) { bitmaps[it.id] } }
             finally { node.endRecording() }
             nodeDirty = false
         }
@@ -191,7 +210,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val o = dp(1.2f) / zoom
         for (k in 1..3) c.drawRect(-o * k * 0.4f, o * k * 0.5f, w + o * k * 0.4f, h + o * k, shadow)
         if (c.isHardwareAccelerated) c.drawRenderNode(node)
-        else SketchRender.drawPage(c, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), items) { bitmaps[it.id] }
+        else SketchRender.drawPage(c, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), items, { texts[it.asset] }, textFace) { bitmaps[it.id] }
         outline.color = if (dark) 0xFF2E2E2E.toInt() else 0xFFCFCAC0.toInt()
         outline.strokeWidth = dp(1f) / zoom
         c.drawRect(0f, 0f, w, h, outline)
@@ -235,15 +254,12 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         selectPaint.style = Paint.Style.STROKE
         c.drawRect(r, selectPaint)
         selectPaint.pathEffect = null
-        if (it.kind != SketchItem.PICTURE) return
+        if (it.kind == SketchItem.DOCUMENT) return
         selectPaint.style = Paint.Style.FILL
         c.drawCircle(r.right, r.bottom, dp(9f), selectPaint)
         selectPaint.color = SketchRender.paperColor(dark)
         c.drawCircle(r.right, r.bottom, dp(4f), selectPaint)
     }
-
-    /** The topmost placed item under a screen point. */
-    private fun itemAt(x: Float, y: Float): SketchItem? = items.lastOrNull { itemRect(it).contains(x, y) }
 
     private fun onHandle(it: SketchItem, x: Float, y: Float): Boolean {
         val r = itemRect(it)
@@ -254,7 +270,13 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private fun dragTo(x: Float, y: Float) {
         val start = dragStart ?: return
         val dx = (x - fDownX) / scale; val dy = (y - fDownY) / scale
-        val next = if (dragMode == 2) {
+        val text = if (start.kind == SketchItem.TEXT) texts[start.asset] else null
+        val face = textFace
+        val next = if (dragMode == 2 && text != null && face != null) {
+            // A text box gets wider or narrower and its words re-wrap.
+            val w = (start.w + dx).coerceIn(0.06f, 1.2f)
+            start.copy(w = w, h = SketchText.height(text, face, start.textSize, w))
+        } else if (dragMode == 2) {
             val w = (start.w + dx).coerceIn(0.05f, 3f)
             start.copy(w = w, h = w * start.h / start.w)
         } else {
@@ -269,7 +291,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val start = dragStart
         val now = selected
         if (start != null && now != null && dragMode != 0) {
-            if (commit && (now.x != start.x || now.y != start.y || now.w != start.w)) listener?.onItemChanged(start, now)
+            if (commit && (now.x != start.x || now.y != start.y || now.w != start.w || now.h != start.h)) listener?.onItemChanged(start, now)
             else if (!commit) { items = items.map { if (it.id == start.id) start else it }; selected = start; contentChanged() }
         }
         dragMode = 0; dragStart = null
@@ -368,13 +390,17 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
                 if (sel != null) {
                     // Drag the selected picture or its corner; touching elsewhere lets it go.
                     when {
-                        sel.kind == SketchItem.PICTURE && onHandle(sel, e.x, e.y) -> { dragMode = 2; dragStart = sel; pressConsumed = true; return true }
-                        sel.kind == SketchItem.PICTURE && itemRect(sel).contains(e.x, e.y) -> { dragMode = 1; dragStart = sel; pressConsumed = true; return true }
+                        sel.kind != SketchItem.DOCUMENT && onHandle(sel, e.x, e.y) -> { dragMode = 2; dragStart = sel; pressConsumed = true; return true }
+                        sel.kind != SketchItem.DOCUMENT && itemRect(sel).contains(e.x, e.y) -> { dragMode = 1; dragStart = sel; pressConsumed = true; return true }
                         else -> { select(null); listener?.onItemSelected(null) }
                     }
                 }
-                pressCandidate = itemAt(e.x, e.y)
-                if (pressCandidate != null) postDelayed(longPress, if (pressCandidate?.kind == SketchItem.DOCUMENT) 700L else 450L)
+                // Long-press a picture or text to select it; anywhere else on the page (a document page
+                // included) offers to paste or type text, and to select the document page.
+                pressCandidate = items.lastOrNull { it.kind != SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
+                pressDocument = items.lastOrNull { it.kind == SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
+                val onPage = e.x in originX..(originX + scale) && e.y in originY..(originY + scale * SketchFile.ASPECT)
+                if (pressCandidate != null || onPage) postDelayed(longPress, 450L)
                 if (settings.fingerDraw) { startPen(e, 0, false, finger = true); return true }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {

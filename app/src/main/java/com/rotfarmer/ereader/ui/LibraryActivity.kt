@@ -444,7 +444,7 @@ class LibraryActivity : Activity() {
                     val page = sketches.latestPage(sb.id) ?: sb.currentPage
                     sketches.strokes(sb.id, page) to sketches.items(sb.id, page)
                 }
-                withContext(Dispatchers.Default) { SketchRender.bitmap(dp(150), sb.paper, strokes, settings.dark, settings.pressure, items, sketches) }
+                withContext(Dispatchers.Default) { SketchRender.bitmap(dp(150), sb.paper, strokes, settings.dark, settings.pressure, items, sketches, com.rotfarmer.ereader.sketch.SketchText.face(this@LibraryActivity)) }
             } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
             thumbsLoading.remove(key)
             if (bmp != null) {

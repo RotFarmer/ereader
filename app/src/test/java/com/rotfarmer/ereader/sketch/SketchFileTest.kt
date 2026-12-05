@@ -100,6 +100,23 @@ class SketchFileTest {
         assertEquals(1, v)
     }
 
+    @Test fun textTravelsInTheFileAndOnlyTextNeedsTheNewestFormat() {
+        val txt = "c".repeat(64) + ".txt"
+        val note = SketchItem(4, 1, SketchItem.TEXT, txt, 26, 0.1f, 0.2f, 0.6f, 0.1f, 1L, 1L)
+        val words = "Remember: chapter 3, the storm".toByteArray()
+        val out = ByteArrayOutputStream()
+        SketchFile.write(out, meta, deleted = {}, strokes = {}, items = listOf(note), assets = listOf(txt to { ByteArrayInputStream(words) }))
+        val readItems = ArrayList<SketchItem>()
+        var file: ByteArray? = null
+        SketchFile.read(ByteArrayInputStream(out.toByteArray()), {}, { _, _ -> }, {}, { readItems += it }, { _, input -> file = input.readBytes() })
+        assertEquals(listOf(note), readItems)
+        assertEquals(0.026f, readItems[0].textSize, 1e-6f)
+        assertArrayEquals(words, file)
+        assertEquals(3, SketchFile.versionFor(listOf(note)))
+        assertEquals(2, SketchFile.versionFor(listOf(item(1, 1))))
+        assertEquals(1, SketchFile.versionFor(emptyList()))
+    }
+
     @Test fun aRemovedPictureStaysRemovedAndTheNewestPositionWins() {
         val moved = item(1, 20, x = 0.6f)
         val old = item(1, 10, x = 0.1f)

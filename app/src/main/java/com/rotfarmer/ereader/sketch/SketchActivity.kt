@@ -179,7 +179,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     private fun build() {
         root = FrameLayout(this).apply { setBackgroundColor(SketchRender.deskColor(settings.dark)) }
-        view = SketchView(this, settings).apply { dark = settings.dark; listener = this@SketchActivity }
+        view = SketchView(this, settings).apply { dark = settings.dark; listener = this@SketchActivity; textFace = SketchText.face(this@SketchActivity) }
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
 
         topBar = LinearLayout(this).apply {
@@ -209,6 +209,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
             setOnClickListener { settings.sketchToolbarVisible = !settings.sketchToolbarVisible; buildToolbar() }
         }
         topBar.addView(penBtn)
+        topBar.addView(IconButton(this, Icons.TEXT, ui).apply { contentDescription = "Paste or type text"; setOnClickListener { newText(null) } })
         topBar.addView(IconButton(this, ICON_IMPORT, ui).apply { contentDescription = "Import a picture or document"; setOnClickListener { pickImport() } })
         topBar.addView(IconButton(this, Icons.SHARE, ui).apply { contentDescription = "Share and sync"; setOnClickListener { showShare(this) } })
         topBar.addView(IconButton(this, Icons.MORE, ui).apply { contentDescription = "More"; setOnClickListener { showMore(this) } })
@@ -287,6 +288,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     private fun showPage(index: Int) {
         scope.launch {
             val (list, items) = withContext(SketchStore.io) { store.strokes(bookId, index) to store.items(bookId, index) }
+            loadTexts(items)
             view.setPage(index, list)
             view.setItems(items)
             loadPictures(items)
@@ -353,7 +355,9 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         if (itemsGone.isNotEmpty() || itemsAgain.isNotEmpty() || moved != null) {
             val list = view.pageItems.filter { it.id !in itemsGone }.map { if (moved != null && it.id == moved.second.id) moved.second else it } + itemsAgain
             view.setItems(list.sortedWith(compareByDescending<SketchItem> { it.kind }.thenBy { it.created }))
-            loadPictures(itemsAgain + listOfNotNull(moved?.second))
+            val shown = itemsAgain + listOfNotNull(moved?.second)
+            scope.launch { loadTexts(shown) }
+            loadPictures(shown)
             refreshBar()
         }
         save {
@@ -396,6 +400,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     private fun loadPictures(items: List<SketchItem>) {
         for (item in items) {
+            if (item.kind == SketchItem.TEXT) continue
             val (key, px) = pictureKey(item)
             val cached = pictureCache.get(key)
             if (cached != null) { view.setItemBitmap(item.id, cached); continue }
@@ -430,6 +435,12 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         val sel = view.selected
         when {
             imp != null -> { text(imp.first); action("Cancel") { imp.second() } }
+            sel != null && sel.kind == SketchItem.TEXT -> {
+                text("Drag to move · drag the corner to change the width")
+                action("Edit") { view.selected?.let(::editText) }
+                action("Remove") { view.selected?.let(::removeItem) }
+                action("Done", filled = true) { view.select(null); refreshBar() }
+            }
             sel != null && sel.kind == SketchItem.DOCUMENT -> {
                 text("Document page")
                 action("Remove") { view.selected?.let(::removeItem) }
@@ -470,6 +481,130 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
                     toast("Removed $n ${if (n == 1) "page" else "pages"}")
                 }
             }.show()
+    }
+
+    // ------------------------------------------------------------------ text
+
+    /** Words of text boxes by their stored file name (they never change: an edit stores new words). */
+    private val texts = HashMap<String, String>()
+
+    /** Reads the words of any text boxes among [items] (small files) and hands them to the page. */
+    private suspend fun loadTexts(items: List<SketchItem>) {
+        val missing = items.filter { it.kind == SketchItem.TEXT && it.asset !in texts }.map { it.asset }.distinct()
+        // Only words actually read are kept; a file still on its way from another device is tried again next time.
+        if (missing.isNotEmpty()) texts.putAll(withContext(Dispatchers.IO) { missing.mapNotNull { a -> store.text(a)?.let { a to it } }.toMap() })
+        view.setTexts(HashMap(texts))
+    }
+
+    private fun clipboardText(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).coerceToText(this)?.toString()?.takeIf { it.isNotBlank() }
+    }
+
+    override fun onLongPressEmpty(x: Float, y: Float, screenX: Float, screenY: Float, document: SketchItem?) {
+        popups.dismissAll()
+        val c = card(this, ui, 8)
+        val clip = clipboardText()
+        fun row(t: String, f: () -> Unit) = c.addView(label(this, t, ui, 15.5f).apply {
+            setPadding(dp(14), dp(12), dp(24), dp(12)); setOnClickListener { popups.dismissAll(); f() }
+        })
+        if (clip != null) row("Paste text here") { placeText(clip, SketchText.DEFAULT_SIZE, x, y) }
+        row("Type text here…") { textDialog("", SketchText.DEFAULT_SIZE, "Text", false) { t, size, _ -> placeText(t, size, x, y) } }
+        if (document != null) row("Select the document page") { view.select(document); refreshBar() }
+        popups.show(c, RectF(screenX, screenY, screenX, screenY), below = true, maxWidthDp = 280)
+    }
+
+    /** The T button: a text box, ready with what's on the clipboard (typing replaces it). */
+    private fun newText(at: android.graphics.PointF?) {
+        val clip = clipboardText() ?: ""
+        textDialog(clip, SketchText.DEFAULT_SIZE, if (clip.isEmpty()) "Text" else "Paste text", allowPages = true) { t, size, asPages ->
+            if (asPages) placeTextAsPages(t) else placeText(t, size, at?.x, at?.y)
+        }
+    }
+
+    /** Write or edit text: the words, their size, and (for new text) whether long text gets pages of its own. */
+    private fun textDialog(initial: String, size: Int, titleText: String, allowPages: Boolean, done: (String, Int, Boolean) -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        val input = EditText(this).apply {
+            setText(initial); selectAll()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minLines = 4; maxLines = 10; gravity = Gravity.TOP or Gravity.START; textSize = 16f
+            setTextColor(ui.fg); setHintTextColor(ui.muted); hint = "Type or paste text"
+        }
+        box.addView(input, LinearLayout.LayoutParams(-1, -2))
+        var chosen = SketchText.SIZES.indexOf(size).coerceAtLeast(0)
+        box.addView(sectionTitle(this, "Size", ui))
+        box.addView(Segmented(this, SketchText.SIZE_NAMES, chosen, ui) { chosen = it })
+        var asPages = allowPages && initial.length > 1500
+        if (allowPages) box.addView(toggleRow(this, "On pages of their own", "For long text: laid out like a document you can write on", asPages, ui) { asPages = it })
+        dialog(this, settings.dark).setTitle(titleText).setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton(if (initial.isEmpty() || allowPages) "Place" else "Save") { _, _ ->
+                val t = input.text.toString().trimEnd()
+                if (t.isNotBlank()) done(t, SketchText.SIZES[chosen], asPages)
+            }.show()
+    }
+
+    /** A new text box at ([x], [y]) in page units, or near the top of the page. */
+    private fun placeText(text: String, size: Int, x: Float?, y: Float?) {
+        val face = view.textFace ?: return
+        hasImports = true
+        val page = view.page
+        val s = size / 1000f
+        // Short notes get a box that fits them; longer text wraps at most of the page width.
+        val w = (SketchText.naturalWidth(text, face, s) + 0.01f).coerceIn(0.12f, 0.76f)
+        val left = (x ?: 0.12f).coerceIn(0.02f, maxOf(0.02f, 0.98f - w))
+        val top = (y ?: 0.12f).coerceIn(0.02f, SketchFile.ASPECT - 0.05f)
+        val h = SketchText.height(text, face, s, w)
+        scope.launch {
+            val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, text) }
+            texts[asset] = text
+            val now = System.currentTimeMillis()
+            val item = SketchItem(SketchStore.newStrokeId(), page, SketchItem.TEXT, asset, size, left, top, w, h, now, now)
+            if (view.page != page) return@launch
+            view.setTexts(HashMap(texts))
+            view.setItems(view.pageItems + item)
+            record(page, Op(emptyList(), emptyList(), itemsAdded = listOf(item)))
+            save { store.addItems(bookId, listOf(item)) }
+            syncLater()
+            view.select(item); refreshBar()
+            if (top + h > SketchFile.ASPECT) toast("The text runs past the bottom of the page. Drag the corner to make it wider, or paste it on pages of its own.")
+        }
+    }
+
+    private fun placeTextAsPages(text: String) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val stop = { cancelled.set(true); importing = null; refreshBar() }
+        importing = "Laying out the text…" to stop; refreshBar()
+        scope.launch {
+            val doc = try { withContext(Dispatchers.IO) { SketchAssets.prepareText(app, text, { cancelled.get() }) { } } }
+            catch (e: CancellationException) { if (!cancelled.get()) throw e; null }
+            catch (e: Exception) { if (!cancelled.get()) toast(e.message ?: "Couldn't lay out the text"); null }
+            if (importing?.second === stop) importing = null
+            refreshBar()
+            if (doc != null && !cancelled.get()) placeDocument(doc, doc.pageSizes.indices.toList())
+        }
+    }
+
+    private fun editText(item: SketchItem) {
+        val old = texts[item.asset] ?: return
+        textDialog(old, item.sourcePage, "Edit text", allowPages = false) { t, size, _ ->
+            val face = view.textFace ?: return@textDialog
+            val page = view.page
+            scope.launch {
+                val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, t) }
+                texts[asset] = t
+                val after = item.copy(asset = asset, sourcePage = size, h = SketchText.height(t, face, size / 1000f, item.w))
+                view.setTexts(HashMap(texts))
+                view.setItems(view.pageItems.map { if (it.id == item.id) after else it })
+                view.select(after); refreshBar()
+                record(page, Op(emptyList(), emptyList(), moved = item to after))
+                save { store.moveItem(bookId, after) }
+                syncLater()
+            }
+        }
     }
 
     private fun pickImport() {
@@ -665,6 +800,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
             val since = System.currentTimeMillis()
             val list = withContext(SketchStore.io) { store.strokes(bookId, page) }
             val items = withContext(SketchStore.io) { store.items(bookId, page) }
+            loadTexts(items)
             if (view.page == page) {
                 // Keep strokes drawn while the page was loading; they are saved right after.
                 val ids = list.mapTo(HashSet()) { it.id }
@@ -856,7 +992,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         scope.launch {
             try {
                 val f = withContext(Dispatchers.Default) {
-                    val bmp = SketchRender.bitmap(1600, b.paper, strokes, false, settings.pressure, items, store)
+                    val bmp = SketchRender.bitmap(1600, b.paper, strokes, false, settings.pressure, items, store, SketchText.face(app))
                     val file = File(SharedFiles.dir(app), "${SketchSync.safeName(b.title)} p${page + 1}.png")
                     try { file.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) } } finally { bmp.recycle() }
                     file
@@ -894,7 +1030,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
                     toast("Saving the PDF…")
                     // Off the database thread: drawing stays responsive while a long export runs.
                     withContext(Dispatchers.IO) {
-                        contentResolver.openOutputStream(uri, "w")?.use { SketchRender.pdf(store, bookId, it, settings.pressure) } ?: error("Couldn't write the file")
+                        contentResolver.openOutputStream(uri, "w")?.use { SketchRender.pdf(store, bookId, it, settings.pressure, SketchText.face(app)) } ?: error("Couldn't write the file")
                     }
                     toast("PDF saved")
                 } catch (e: CancellationException) { throw e } catch (e: Exception) { toast(e.message ?: "Couldn't save the PDF") }

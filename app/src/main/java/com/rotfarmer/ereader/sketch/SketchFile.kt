@@ -37,10 +37,11 @@ class SketchStrokeRecord(
 )
 
 /**
- * A picture, or a page of a document, placed on a sketchbook page under the drawing. [asset] names
- * the stored file (its SHA-256 and extension); [sourcePage] is the document page (0 for pictures).
- * Position and size are in page units. [time] is the last change (for merging); [deleted] is when
- * it was removed, or 0.
+ * A picture, a page of a document, or a block of text, placed on a sketchbook page under the
+ * drawing. [asset] names the stored file (its SHA-256 and extension: the picture, the PDF, or the
+ * text as UTF-8). [sourcePage] is the document page for documents, the text size (in thousandths
+ * of the page width) for text, and 0 for pictures. Position and size are in page units. [time] is
+ * the last change (for merging); [deleted] is when it was removed, or 0.
  */
 data class SketchItem(
     val id: Long,
@@ -59,7 +60,11 @@ data class SketchItem(
     companion object {
         const val PICTURE = 0
         const val DOCUMENT = 1
+        const val TEXT = 2
     }
+
+    /** For text: its size as a fraction of the page width. */
+    val textSize: Float get() = sourcePage / 1000f
 }
 
 /**
@@ -79,15 +84,18 @@ object SketchFile {
     const val MAX_PAGES = 10000
 
     private const val MAGIC = "E-Reader sketchbook"
-    /** 1: drawing only. 2: adds placed pictures and documents (only written when there are any). */
-    private const val VERSION = 2
+    /**
+     * 1: drawing only. 2: adds placed pictures and documents. 3: adds text. Each is only written
+     * when needed, so devices that haven't updated keep syncing sketchbooks that don't use it.
+     */
+    private const val VERSION = 3
     private const val META = "sketchbook"
     private const val DELETED = "deleted"
     private const val STROKES = "strokes"
     private const val ITEMS = "items"
     private const val ASSET_PREFIX = "assets/"
     private const val MAX_POINTS = 200_000
-    private val ASSET_NAME = Regex("[0-9a-f]{64}\\.(pdf|jpg|png|webp)")
+    private val ASSET_NAME = Regex("[0-9a-f]{64}\\.(pdf|jpg|png|webp|txt)")
 
     fun isAssetName(name: String) = ASSET_NAME.matches(name)
 
@@ -113,7 +121,7 @@ object SketchFile {
             zip.putNextEntry(ZipEntry(META))
             DataOutputStream(zip).run {
                 // Sketchbooks without pictures stay readable by older versions of the app.
-                writeUTF(MAGIC); writeInt(if (items.isEmpty()) 1 else VERSION)
+                writeUTF(MAGIC); writeInt(versionFor(items))
                 writeUTF(meta.id); writeUTF(meta.title); writeLong(meta.titleTime)
                 writeInt(meta.paper); writeLong(meta.paperTime); writeInt(meta.pages)
                 writeFloat(ASPECT); writeLong(meta.created)
@@ -235,6 +243,13 @@ object SketchFile {
             }
             if (meta == null) throw IOException("Not a sketchbook")
         }
+    }
+
+    /** The oldest format that can hold [items]. */
+    fun versionFor(items: List<SketchItem>): Int = when {
+        items.any { it.kind == SketchItem.TEXT } -> 3
+        items.isNotEmpty() -> 2
+        else -> 1
     }
 
     private fun keepOpenStream(input: InputStream): InputStream = object : FilterInputStream(input) { override fun close() {} }

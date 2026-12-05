@@ -79,12 +79,34 @@ object SketchAssets {
                     try { layout(context, doc, out, cancel, progress) } catch (e: Throwable) { out.delete(); throw e }
                 }
             }
-            try {
-                val sizes = try { PdfDoc(pdf).use { d -> (0 until d.pageCount).map { d.pageSize(it) } } }
-                catch (e: IllegalArgumentException) { throw IOException(e.message ?: "This PDF can't be opened") }
-                if (sizes.isEmpty()) throw IOException("That document has no pages")
-                return Prepared.Document(store(store, pdf, "pdf"), title, sizes)
-            } finally { if (pdf != tmp) pdf.delete() }
+            try { return document(store, pdf, title) } finally { if (pdf != tmp) pdf.delete() }
+        } finally { tmp.delete() }
+    }
+
+    private fun document(store: SketchStore, pdf: File, title: String): Prepared.Document {
+        val sizes = try { PdfDoc(pdf).use { d -> (0 until d.pageCount).map { d.pageSize(it) } } }
+        catch (e: IllegalArgumentException) { throw IOException(e.message ?: "This PDF can't be opened") }
+        if (sizes.isEmpty()) throw IOException("That document has no pages")
+        return Prepared.Document(store(store, pdf, "pdf"), title, sizes)
+    }
+
+    /** Pasted text too long for a text box, laid out as pages of its own (like an imported text file). */
+    fun prepareText(context: Context, text: String, cancel: () -> Boolean, progress: (String) -> Unit): Prepared.Document {
+        val store = SketchStore.of(context)
+        val title = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: "Pasted text"
+        val out = File.createTempFile("layout-", ".pdf", context.cacheDir)
+        try {
+            layout(context, TextParser.parseString(text, title), out, cancel, progress)
+            return document(store, out, title)
+        } finally { out.delete() }
+    }
+
+    /** Stores a text box's words as a small UTF-8 file named by its SHA-256. */
+    fun storeText(store: SketchStore, text: String): String {
+        val tmp = File.createTempFile("text-", ".tmp", store.assetsDir)
+        try {
+            tmp.writeText(text)
+            return store(store, tmp, "txt")
         } finally { tmp.delete() }
     }
 

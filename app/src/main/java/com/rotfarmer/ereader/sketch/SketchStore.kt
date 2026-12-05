@@ -248,14 +248,17 @@ class SketchStore private constructor(context: Context) : SQLiteOpenHelper(conte
         }
     }
 
-    /** A picture was moved or resized. */
+    /** A picture was moved or resized, or a text box was moved, resized or edited. */
     fun moveItem(id: String, item: SketchItem) {
         tx { db ->
-            db.execSQL("UPDATE items SET x = ?, y = ?, w = ?, h = ?, time = ? WHERE id = ? AND book = ? AND deleted = 0",
-                arrayOf<Any>(item.x, item.y, item.w, item.h, System.currentTimeMillis(), item.id, id))
+            db.execSQL("UPDATE items SET x = ?, y = ?, w = ?, h = ?, asset = ?, source_page = ?, time = ? WHERE id = ? AND book = ? AND deleted = 0",
+                arrayOf<Any>(item.x, item.y, item.w, item.h, item.asset, item.sourcePage, System.currentTimeMillis(), item.id, id))
             change(id, ContentValues())
         }
     }
+
+    /** A text box's words (stored like any other file, by their SHA-256). */
+    fun text(asset: String): String? = assetFile(asset).takeIf { it.isFile }?.readText()
 
     /** Removed items keep their row so other devices learn they were removed. */
     fun removeItems(id: String, ids: Collection<Long>) {
