@@ -42,6 +42,10 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
          * in pixels). [document] is the document page under it, if any.
          */
         fun onLongPressEmpty(x: Float, y: Float, screenX: Float, screenY: Float, document: SketchItem?)
+        /** A finger tapped a text box (to edit it). */
+        fun onTextTapped(item: SketchItem)
+        /** The page was touched while text is being typed (finish typing). */
+        fun onTouchWhileEditing()
     }
 
     var listener: Listener? = null
@@ -97,7 +101,22 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private var fitLeft = 0f; private var fitTop = 0f; private var fitW = 1f
     private var zoom = 1f; private var panX = 0f; private var panY = 0f
     private val originX get() = fitLeft + panX
-    private val originY get() = fitTop + panY
+    private val originY get() = fitTop + panY + shiftY
+    /** Moves the page up while typing, so the keyboard doesn't cover the text. */
+    var shiftY = 0f
+        set(v) { field = v; invalidate() }
+    /** Screen position of a point on the page, and pixels per page width (for the typing box). */
+    fun screenX(x: Float) = originX + x * scale
+    fun screenY(y: Float) = originY + y * scale
+    val pixelsPerUnit: Float get() = scale
+    /** Called after each redraw, so a typing box can follow zooming and moving. */
+    var onTransform: (() -> Unit)? = null
+    /** While typing: the text box being typed in is drawn by the typing box, not the page. */
+    var editing = false
+    var hiddenId: Long? = null
+        set(v) { field = v; contentChanged() }
+    private var swallowFinger = false
+    private var fDownTime = 0L
     private val scale get() = fitW * zoom
 
     // Paper and finished strokes are recorded once and redrawn cheaply every frame.
@@ -198,7 +217,8 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
             nodeWidth = w
             node.setPosition(0, 0, ceil(w).toInt(), ceil(h).toInt())
             val rc = node.beginRecording()
-            try { SketchRender.drawPage(rc, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), items, { texts[it.asset] }, textFace) { bitmaps[it.id] } }
+            val shown = if (hiddenId == null) items else items.filter { it.id != hiddenId }
+            try { SketchRender.drawPage(rc, w, paper, strokes, dark, settings.pressure, painter, max(1f, density * 0.6f), shown, { texts[it.asset] }, textFace) { bitmaps[it.id] } }
             finally { node.endRecording() }
             nodeDirty = false
         }
@@ -216,6 +236,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         c.drawRect(0f, 0f, w, h, outline)
         c.restore()
         selected?.let { drawSelection(c, it) }
+        onTransform?.invoke()
 
         if (liveCount > 0 && !penErasing) {
             c.save()
@@ -273,10 +294,9 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val text = if (start.kind == SketchItem.TEXT) texts[start.asset] else null
         val face = textFace
         val next = if (dragMode == 2 && text != null && face != null) {
-            // The box takes the new size and the text re-fits it: as large as fits.
-            val w = (start.w + dx).coerceIn(0.06f, 1.2f)
-            val h = (start.h + dy).coerceIn(0.03f, 2f)
-            start.copy(w = w, h = h, sourcePage = Math.round(SketchText.fit(text, face, w, h, SketchText.MAX_SIZE) * 1000))
+            // A text box gets wider or narrower and its words re-wrap.
+            val w = (start.w + dx).coerceIn(0.1f, 1.2f)
+            start.copy(w = w, h = SketchText.height(text, face, start.textSize, w))
         } else if (dragMode == 2) {
             val w = (start.w + dx).coerceIn(0.05f, 3f)
             start.copy(w = w, h = w * start.h / start.w)
@@ -334,6 +354,15 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val idx = if (samsung) 0 else e.actionIndex
         val tt = e.getToolType(idx)
         val stylus = samsung || tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER
+        if (act == MotionEvent.ACTION_DOWN && editing) {
+            listener?.onTouchWhileEditing()
+            // A finger tap just finishes typing; the pen goes on to draw.
+            if (!stylus) { swallowFinger = true; return true }
+        }
+        if (swallowFinger) {
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) swallowFinger = false
+            return true
+        }
         when (act) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (stylus && penPointer == -1) {
@@ -383,7 +412,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private fun finger(e: MotionEvent, act: Int): Boolean {
         when (act) {
             MotionEvent.ACTION_DOWN -> {
-                fActive = true; fMulti = false; pinched = false; pressConsumed = false
+                fActive = true; fMulti = false; pinched = false; pressConsumed = false; fDownTime = e.eventTime
                 fDownX = e.x; fDownY = e.y; fLastX = e.x; fLastY = e.y
                 fIgnore = palmLikely()
                 if (fIgnore) return true
@@ -401,7 +430,9 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
                 pressCandidate = items.lastOrNull { it.kind != SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
                 pressDocument = items.lastOrNull { it.kind == SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
                 val onPage = e.x in originX..(originX + scale) && e.y in originY..(originY + scale * SketchFile.ASPECT)
-                if (pressCandidate != null || onPage) postDelayed(longPress, 450L)
+                // An empty spot needs a longer, deliberate hold, never while finger-drawing or just after the pen was used.
+                val emptyOk = onPage && !settings.fingerDraw && SystemClock.uptimeMillis() - lastStylusTime > 2000
+                if (pressCandidate != null) postDelayed(longPress, 450L) else if (emptyOk) postDelayed(longPress, 650L)
                 if (settings.fingerDraw) { startPen(e, 0, false, finger = true); return true }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -438,6 +469,10 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
                 if (dragMode != 0) { endDrag(commit = true); fActive = false; return true }
+                if (fActive && !fIgnore && !fMulti && !pinched && !pressConsumed && hypot(e.x - fDownX, e.y - fDownY) < slop && e.eventTime - fDownTime < 350) {
+                    val t = items.lastOrNull { it.kind == SketchItem.TEXT && itemRect(it).contains(e.x, e.y) }
+                    if (t != null) { fActive = false; listener?.onTextTapped(t); return true }
+                }
                 if (fActive && !fIgnore && !fMulti && !pinched && !pressConsumed && zoom <= 1.01f) {
                     val dx = e.x - fDownX; val dy = e.y - fDownY
                     if (abs(dx) > max(dp(60f), width * 0.1f) && abs(dx) > abs(dy) * 1.4f) listener?.onTurn(if (dx < 0) 1 else -1)

@@ -128,6 +128,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     override fun onPause() {
         super.onPause()
+        finishTyping()
         main.removeCallbacks(poll)
         main.removeCallbacks(syncSoon)
         // Pass this visit's drawing on to the shared file; finishes even after the screen closes.
@@ -150,7 +151,11 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (popups.isShowing) popups.dismissTop() else finish()
+        when {
+            typing != null -> finishTyping()
+            popups.isShowing -> popups.dismissTop()
+            else -> finish()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -160,6 +165,8 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
+        // The keyboard's height arrives as insets; the page is moved up by hand to keep the typing in view.
+        @Suppress("DEPRECATION") window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
     @Suppress("DEPRECATION")
@@ -179,6 +186,12 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     private fun build() {
         root = FrameLayout(this).apply { setBackgroundColor(SketchRender.deskColor(settings.dark)) }
+        root.setOnApplyWindowInsetsListener { _, ins ->
+            @Suppress("DEPRECATION")
+            keyboardHeight = if (Build.VERSION.SDK_INT >= 30) ins.getInsets(WindowInsets.Type.ime()).bottom else ins.systemWindowInsetBottom
+            if (typing != null) root.post { keepTypingInView() }
+            ins
+        }
         view = SketchView(this, settings).apply { dark = settings.dark; listener = this@SketchActivity; textFace = SketchText.face(this@SketchActivity) }
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
 
@@ -209,7 +222,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
             setOnClickListener { settings.sketchToolbarVisible = !settings.sketchToolbarVisible; buildToolbar() }
         }
         topBar.addView(penBtn)
-        topBar.addView(IconButton(this, Icons.TEXT, ui).apply { contentDescription = "Paste or type text"; setOnClickListener { newText() } })
+        topBar.addView(IconButton(this, Icons.TEXT, ui).apply { contentDescription = "Type text"; setOnClickListener { newTextBox() } })
         topBar.addView(IconButton(this, ICON_IMPORT, ui).apply { contentDescription = "Import a picture or document"; setOnClickListener { pickImport() } })
         topBar.addView(IconButton(this, Icons.SHARE, ui).apply { contentDescription = "Share and sync"; setOnClickListener { showShare(this) } })
         topBar.addView(IconButton(this, Icons.MORE, ui).apply { contentDescription = "More"; setOnClickListener { showMore(this) } })
@@ -285,10 +298,16 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
 
     // ------------------------------------------------------------------ pages
 
-    private fun showPage(index: Int) {
-        scope.launch {
-            val (list, items) = withContext(SketchStore.io) { store.strokes(bookId, index) to store.items(bookId, index) }
-            loadTexts(items)
+    private fun showPage(index: Int) { scope.launch { loadPage(index) } }
+
+    private suspend fun loadPage(index: Int) {
+        run {
+            val (list, items) = withContext(SketchStore.io) {
+                val items = store.items(bookId, index)
+                readTexts(items)
+                store.strokes(bookId, index) to items
+            }
+            view.setTexts(HashMap(texts))
             view.setPage(index, list)
             view.setItems(items)
             loadPictures(items)
@@ -299,6 +318,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     private fun turn(step: Int) {
+        finishTyping()
         val b = book ?: return
         val next = view.page + step
         if (next < 0) return
@@ -351,10 +371,21 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         val now = System.currentTimeMillis()
         val itemsGone = op.itemsAdded.map { current(it.id) }.toSet()
         val itemsAgain = op.itemsRemoved.map { it.copy(id = SketchStore.newStrokeId(), time = now, deleted = 0L).also { copy -> restoredAs[current(it.id)] = copy.id } }
-        val moved = op.moved?.let { (before, after) -> val id = current(after.id); after.copy(id = id) to before.copy(id = id) }
+        val moved = op.moved?.let { (before, after) ->
+            val id = current(after.id)
+            val now2 = view.pageItems.firstOrNull { it.id == id } ?: after.copy(id = id)
+            val back = if (before.asset == after.asset && before.sourcePage == after.sourcePage) {
+                // Only the position and size changed: put those back, keeping the current words.
+                val face = view.textFace
+                val words = texts[now2.asset]
+                val h = if (now2.kind == SketchItem.TEXT && face != null && words != null) SketchText.height(words, face, now2.textSize, before.w) else before.h
+                now2.copy(x = before.x, y = before.y, w = before.w, h = h)
+            } else before.copy(id = id)
+            now2 to back
+        }
         if (itemsGone.isNotEmpty() || itemsAgain.isNotEmpty() || moved != null) {
             val list = view.pageItems.filter { it.id !in itemsGone }.map { if (moved != null && it.id == moved.second.id) moved.second else it } + itemsAgain
-            view.setItems(list.sortedWith(compareByDescending<SketchItem> { it.kind }.thenBy { it.created }))
+            view.setItems(list.sortedWith(compareByDescending<SketchItem> { it.kind == SketchItem.DOCUMENT }.thenBy { it.created }))
             val shown = itemsAgain + listOfNotNull(moved?.second)
             scope.launch { loadTexts(shown) }
             loadPictures(shown)
@@ -372,6 +403,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     override fun onUndo() {
+        finishTyping()
         val page = view.page
         val op = undo[page]?.removeLastOrNull() ?: return
         redo.getOrPut(page) { ArrayDeque() }.addLast(invert(page, op))
@@ -379,6 +411,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     override fun onRedo() {
+        finishTyping()
         val page = view.page
         val op = redo[page]?.removeLastOrNull() ?: return
         undo.getOrPut(page) { ArrayDeque() }.addLast(invert(page, op))
@@ -435,9 +468,15 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         val sel = view.selected
         when {
             imp != null -> { text(imp.first); action("Cancel") { imp.second() } }
+            typing != null -> {
+                text("Typing")
+                action("A−") { resizeTyping(up = false) }
+                action("A+") { resizeTyping(up = true) }
+                action("Done", filled = true) { finishTyping() }
+            }
             sel != null && sel.kind == SketchItem.TEXT -> {
                 text("Drag to move · drag the corner to resize")
-                action("Edit") { view.selected?.let(::editText) }
+                action("Edit") { view.selected?.let { startTyping(it) } }
                 action("Remove") { view.selected?.let(::removeItem) }
                 action("Done", filled = true) { view.select(null); refreshBar() }
             }
@@ -486,56 +525,67 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     // ------------------------------------------------------------------ text
 
     /** Words of text boxes by their stored file name (they never change: an edit stores new words). */
-    private val texts = HashMap<String, String>()
+    private val texts = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    /** Reads the words of any text boxes among [items] (small files) and hands them to the page. */
-    private suspend fun loadTexts(items: List<SketchItem>) {
-        val missing = items.filter { it.kind == SketchItem.TEXT && it.asset !in texts }.map { it.asset }.distinct()
-        // Only words actually read are kept; a file still on its way from another device is tried again next time.
-        if (missing.isNotEmpty()) texts.putAll(withContext(Dispatchers.IO) { missing.mapNotNull { a -> store.text(a)?.let { a to it } }.toMap() })
-        view.setTexts(HashMap(texts))
+    /** Reads (on the database thread) the words of any text boxes among [items] not read yet. */
+    private fun readTexts(items: List<SketchItem>) {
+        for (it in items) if (it.kind == SketchItem.TEXT && !texts.containsKey(it.asset)) {
+            // A file still on its way from another device is simply tried again next time.
+            runCatching { store.text(it.asset) }.getOrNull()?.let { words -> synchronized(texts) { texts[it.asset] = words } }
+        }
     }
 
-    private fun clipboardText(): String? {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        val clip = cm.primaryClip ?: return null
-        if (clip.itemCount == 0) return null
-        return clip.getItemAt(0).coerceToText(this)?.toString()?.takeIf { it.isNotBlank() }
+    private suspend fun loadTexts(items: List<SketchItem>) {
+        withContext(SketchStore.io) { readTexts(items) }
+        view.setTexts(synchronized(texts) { HashMap(texts) })
+    }
+
+    /** Text being typed on the page: where its box is, and the size. */
+    private class Typing(val existing: SketchItem?, val page: Int, val x: Float, val y: Float, val w: Float, var size: Float)
+    private var typing: Typing? = null
+    private var editor: EditText? = null
+    private var keyboardHeight = 0
+
+    /** The T button: a text box below what's on the page, with the keyboard open. */
+    private fun newTextBox() {
+        finishTyping()
+        val w = 1f - 2 * SketchText.MARGIN
+        val top = freeTop()
+        if (top != null) { startTyping(null, SketchText.MARGIN, top, w); return }
+        // This page is full: the next empty one.
+        scope.launch {
+            val here = view.page
+            val next = withContext(SketchStore.io) {
+                val b = store.get(bookId) ?: return@withContext -1
+                var p = here + 1
+                while (p < b.pages && !store.pagesFree(bookId, p, 1)) p++
+                if (p >= SketchFile.MAX_PAGES) -1 else { if (p >= b.pages) store.addPages(bookId, p + 1 - b.pages); p }
+            }
+            if (next < 0) { toast("This sketchbook is full"); return@launch }
+            book = withContext(SketchStore.io) { store.get(bookId) }
+            loadPage(next)
+            startTyping(null, SketchText.MARGIN, SketchText.MARGIN, w)
+        }
     }
 
     override fun onLongPressEmpty(x: Float, y: Float, screenX: Float, screenY: Float, document: SketchItem?) {
+        val left = x.coerceIn(SketchText.MARGIN / 2, 1f - SketchText.MARGIN - 0.25f)
+        val top = y.coerceIn(0.01f, SketchFile.ASPECT - 0.04f)
+        val w = 1f - SketchText.MARGIN - left
+        if (document == null) { startTyping(null, left, top, w); return }
         popups.dismissAll()
         val c = card(this, ui, 8)
-        val clip = clipboardText()
         fun row(t: String, f: () -> Unit) = c.addView(label(this, t, ui, 15.5f).apply {
             setPadding(dp(14), dp(12), dp(24), dp(12)); setOnClickListener { popups.dismissAll(); f() }
         })
-        if (clip != null) row("Paste text here") { placeText(clip, y) }
-        row("Type text here…") { typeText("", "Text", "Place") { placeText(it, y) } }
-        if (document != null) row("Select the document page") { view.select(document); refreshBar() }
+        row("Type here") { startTyping(null, left, top, w) }
+        row("Select the document page") { view.select(document); refreshBar() }
         popups.show(c, RectF(screenX, screenY, screenX, screenY), below = true, maxWidthDp = 280)
     }
 
-    /** The T button: pastes what's on the clipboard straight onto the page, or asks for text to type. */
-    private fun newText() {
-        val clip = clipboardText()
-        if (clip != null) placeText(clip, null) else typeText("", "Text", "Place") { placeText(it, null) }
-    }
+    override fun onTextTapped(item: SketchItem) = startTyping(item)
 
-    /** A plain box to type (or edit) text in: just the words; the size takes care of itself. */
-    private fun typeText(initial: String, titleText: String, action: String, done: (String) -> Unit) {
-        val input = EditText(this).apply {
-            setText(initial); setSelection(initial.length)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            minLines = 4; maxLines = 12; gravity = Gravity.TOP or Gravity.START; textSize = 16f
-            setTextColor(ui.fg); setHintTextColor(ui.muted); hint = "Type or paste text"
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        dialog(this, settings.dark).setTitle(titleText).setView(box).setNegativeButton("Cancel", null)
-            .setPositiveButton(action) { _, _ -> val t = input.text.toString().trimEnd(); if (t.isNotBlank()) done(t) }
-            .show()
-        input.requestFocus()
-    }
+    override fun onTouchWhileEditing() = finishTyping()
 
     /** Where new text can start on this page: below whatever is on it already, or null if it's full. */
     private fun freeTop(): Float? {
@@ -543,111 +593,127 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         for (s in view.pageStrokes) bottom = maxOf(bottom, s.bounds.bottom + s.width)
         for (it in view.pageItems) bottom = maxOf(bottom, it.y + it.h)
         val top = if (bottom < 0f) SketchText.MARGIN else maxOf(SketchText.MARGIN, bottom + 0.03f)
-        return if (SketchFile.ASPECT - SketchText.MARGIN - top >= 0.15f) top else null
+        return if (SketchFile.ASPECT - SketchText.MARGIN - top >= 0.12f) top else null
+    }
+
+    private fun startTyping(item: SketchItem) {
+        val words = texts[item.asset] ?: run { toast("This text hasn't arrived from your other device yet"); return }
+        startTyping(item, item.x, item.y, item.w, item.textSize, words)
     }
 
     /**
-     * Lays [text] across the page between the margins, starting at [atY] (or below what's on the
-     * page), as large as fits comfortably. Text too long for that space continues, at a reading
-     * size, on the next empty pages.
+     * Types straight onto the page: a box at the text's place and size, in the page's font, with
+     * the keyboard open. Pasting works as anywhere else (long-press the box, or the keyboard's
+     * clipboard).
      */
-    private fun placeText(text: String, atY: Float?) {
-        val face = view.textFace ?: return
-        hasImports = true
-        val here = view.page
-        val w = 1f - 2 * SketchText.MARGIN
-        val bottom = SketchFile.ASPECT - SketchText.MARGIN
-        val firstTop = atY?.coerceIn(SketchText.MARGIN / 2, bottom - 0.05f) ?: freeTop()
-        scope.launch {
-            val words = HashMap<String, String>()
-            val placed = withContext(SketchStore.io) {
-                val book = store.get(bookId) ?: return@withContext null
-                var pages = book.pages
-                /** The next page after [after] with nothing on it (adding pages at the end if needed). */
-                fun nextFree(after: Int): Int {
-                    var p = after + 1
-                    while (p < pages && !store.pagesFree(bookId, p, 1)) p++
-                    if (p >= pages) {
-                        if (p >= SketchFile.MAX_PAGES) return -1
-                        store.addPages(bookId, p + 1 - pages); pages = p + 1
-                    }
-                    return p
-                }
-                var page = here
-                var top = firstTop ?: SketchText.MARGIN
-                if (firstTop == null) page = nextFree(here)
-                if (page < 0) return@withContext emptyList<SketchItem>()
-                val now = System.currentTimeMillis()
-                fun item(p: Int, t: Float, piece: String, size: Float, h: Float): SketchItem {
-                    val asset = SketchAssets.storeText(store, piece)
-                    words[asset] = piece
-                    return SketchItem(SketchStore.newStrokeId(), p, SketchItem.TEXT, asset, Math.round(size * 1000), SketchText.MARGIN, t, w, h, now, now)
-                }
-                val out = ArrayList<SketchItem>()
-                // Everything on this page, if it can be read comfortably there…
-                val size = SketchText.fit(text, face, w, bottom - top, SketchText.AUTO_MAX)
-                if (size >= 0.016f) {
-                    out += item(page, top, text, size, SketchText.height(text, face, size, w))
-                } else {
-                    // …otherwise page after page at a reading size.
-                    var rest = text
-                    while (rest.isNotEmpty() && out.size < 500) {
-                        val (part, more) = SketchText.split(rest, face, SketchText.FLOW_SIZE, w, bottom - top)
-                        out += item(page, top, part, SketchText.FLOW_SIZE, SketchText.height(part, face, SketchText.FLOW_SIZE, w))
-                        rest = more
-                        if (rest.isEmpty()) break
-                        page = nextFree(page); top = SketchText.MARGIN
-                        if (page < 0) break
-                    }
-                }
-                store.addItems(bookId, out)
-                out
-            } ?: return@launch
-            if (placed.isEmpty()) { toast("This sketchbook is full"); return@launch }
-            book = withContext(SketchStore.io) { store.get(bookId) }
-            texts.putAll(words)
-            view.setTexts(HashMap(texts))
-            for (it in placed) record(it.page, Op(emptyList(), emptyList(), itemsAdded = listOf(it)))
-            syncLater()
-            val first = placed.first()
-            if (first.page == view.page) {
-                view.setItems(view.pageItems + placed.filter { it.page == view.page })
-                view.select(first); refreshBar()
-            } else showPage(first.page)
-            updateTitle()
-            val last = placed.last().page
-            when {
-                first.page != here && last == first.page -> toast("No room on this page, so it's on page ${first.page + 1}")
-                last != first.page -> toast("Continues on ${if (placed.size == 2) "page ${last + 1}" else "pages ${placed[1].page + 1}–${last + 1}"}")
-            }
+    private fun startTyping(existing: SketchItem?, x: Float, y: Float, w: Float, size: Float = SketchText.DEFAULT_SIZE, words: String = "") {
+        finishTyping()
+        popups.dismissAll()
+        view.select(null)
+        typing = Typing(existing, view.page, x, y, w, size)
+        val ed = EditText(this).apply {
+            setText(words); setSelection(words.length)
+            typeface = view.textFace
+            includeFontPadding = false
+            setLineSpacing(0f, SketchText.SPACING)
+            setPadding(0, 0, 0, 0)
+            setTextColor(SketchText.color(settings.dark)); setHintTextColor(ui.muted); hint = "Type here"
+            setBackgroundColor(if (settings.dark) 0x1FFFFFFF else 0x12000000)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            isSingleLine = false
+            gravity = Gravity.TOP or Gravity.START
+            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI or android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { post { keepTypingInView() } }
+            })
         }
+        editor = ed
+        root.addView(ed, 1, FrameLayout.LayoutParams(1, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        view.hiddenId = existing?.id
+        view.editing = true
+        view.onTransform = { placeEditor() }
+        placeEditor()
+        ed.requestFocus()
+        ed.post { (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(ed, 0) }
+        refreshBar()
     }
 
-    private fun editText(item: SketchItem) {
-        val old = texts[item.asset] ?: return
-        typeText(old, "Edit text", "Save") { t ->
-            val face = view.textFace ?: return@typeText
-            val page = view.page
-            scope.launch {
-                val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, t) }
-                texts[asset] = t
-                // Same size; the box grows or shrinks with the words, and shrinks the text if it would run off the page.
-                var size = item.textSize
-                var h = SketchText.height(t, face, size, item.w)
-                val room = SketchFile.ASPECT - item.y
-                if (h > room) { size = SketchText.fit(t, face, item.w, room, size); h = SketchText.height(t, face, size, item.w) }
-                val after = item.copy(asset = asset, sourcePage = Math.round(size * 1000), h = h)
-                view.setTexts(HashMap(texts))
-                view.setItems(view.pageItems.map { if (it.id == item.id) after else it })
-                view.select(after); refreshBar()
-                record(page, Op(emptyList(), emptyList(), moved = item to after))
+    /** Keeps the typing box over its place on the page, at the page's zoom. */
+    private fun placeEditor() {
+        val t = typing ?: return
+        val ed = editor ?: return
+        val scale = view.pixelsPerUnit
+        val lp = ed.layoutParams as FrameLayout.LayoutParams
+        val left = view.screenX(t.x).toInt(); val top = view.screenY(t.y).toInt(); val width = (t.w * scale).toInt().coerceAtLeast(1)
+        if (lp.leftMargin != left || lp.topMargin != top || lp.width != width) {
+            lp.leftMargin = left; lp.topMargin = top; lp.width = width
+            ed.layoutParams = lp
+        }
+        val px = t.size * scale
+        if (kotlin.math.abs(ed.textSize - px) > 0.5f) ed.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px)
+    }
+
+    /** Moves the page up just enough that the line being typed stays above the keyboard. */
+    private fun keepTypingInView() {
+        val ed = editor ?: return
+        if (keyboardHeight <= 0) { view.shiftY = 0f; return }
+        val layout = ed.layout ?: return
+        val line = layout.getLineForOffset(ed.selectionEnd.coerceAtLeast(0))
+        val caretBottom = (ed.layoutParams as FrameLayout.LayoutParams).topMargin + layout.getLineBottom(line)
+        val limit = root.height - keyboardHeight - dp(24)
+        if (caretBottom > limit) view.shiftY -= (caretBottom - limit).toFloat()
+    }
+
+    private fun resizeTyping(up: Boolean) {
+        val t = typing ?: return
+        t.size = SketchText.step(t.size, up)
+        placeEditor()
+        editor?.post { keepTypingInView() }
+    }
+
+    /** Puts the typed text on the page (or removes a box that was emptied). */
+    private fun finishTyping() {
+        val t = typing ?: return
+        val ed = editor
+        typing = null; editor = null
+        val words = (ed?.text?.toString() ?: "").replace("\r\n", "\n").replace('\r', '\n').replace("\t", "    ").trimEnd()
+        if (ed != null) {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(ed.windowToken, 0)
+            root.removeView(ed)
+        }
+        view.editing = false; view.onTransform = null; view.shiftY = 0f; view.hiddenId = null
+        refreshBar()
+        val face = view.textFace ?: return
+        val old = t.existing
+        if (words.isBlank()) { if (old != null && view.page == t.page) removeItem(old); return }
+        if (old != null && texts[old.asset] == words && Math.round(old.textSize * 1000) == Math.round(t.size * 1000)) return
+        hasImports = true
+        scope.launch {
+            val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, words) }
+            synchronized(texts) { texts[asset] = words }
+            val size = Math.round(t.size * 1000)
+            val h = SketchText.height(words, face, size / 1000f, t.w)
+            view.setTexts(synchronized(texts) { HashMap(texts) })
+            if (old != null) {
+                val after = old.copy(asset = asset, sourcePage = size, h = h)
+                if (view.page == t.page) view.setItems(view.pageItems.map { if (it.id == old.id) after else it })
+                record(t.page, Op(emptyList(), emptyList(), moved = old to after))
                 save { store.moveItem(bookId, after) }
-                syncLater()
+            } else {
+                val now = System.currentTimeMillis()
+                val item = SketchItem(SketchStore.newStrokeId(), t.page, SketchItem.TEXT, asset, size, t.x, t.y, t.w, h, now, now)
+                if (view.page == t.page) view.setItems(view.pageItems + item)
+                record(t.page, Op(emptyList(), emptyList(), itemsAdded = listOf(item)))
+                save { store.addItems(bookId, listOf(item)) }
             }
+            syncLater()
         }
     }
 
     private fun pickImport() {
+        finishTyping()
         pick(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
             "image/*", "application/pdf", "application/epub+zip", "application/x-mobipocket-ebook",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain", "text/html", "application/octet-stream",
@@ -859,6 +925,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     private fun showPages(anchor: View) {
+        finishTyping()
         popups.dismissAll()
         val b = book ?: return
         val c = card(this, ui)
@@ -908,6 +975,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     private fun showMore(anchor: View) {
+        finishTyping()
         popups.dismissAll()
         val b = book ?: return
         val c = card(this, ui)
@@ -963,6 +1031,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     // ------------------------------------------------------------------ sharing
 
     private fun showShare(anchor: View) {
+        finishTyping()
         popups.dismissAll()
         val b = book ?: return
         val c = card(this, ui)

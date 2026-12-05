@@ -76,7 +76,7 @@ Library → **Sketchbooks** → **+** → **New sketchbook**. A sketchbook has 3
   - **Pictures** (JPG, PNG, WebP, HEIC) land on the current page, ready to move and resize. Long-press a picture with a finger to select it again: drag to move, drag the corner to resize, or remove it.
   - **Documents** (PDF, EPUB, MOBI, Word, text): choose which pages. Each becomes a sketchbook page you can write on, placed on empty pages from where you are, so nothing you've drawn moves. Books and Word files are laid out into pages first. Long-press a document page (a little longer) to remove it, or the whole document.
   - Imported files travel with the sketchbook when it syncs or is sent as a copy.
-- **Text:** copy text anywhere, then tap **T**: it's pasted straight onto the page, across the page between the margins, below anything already there, and sized to fit (as large as reads comfortably). Long text continues onto the next empty pages. Long-press an empty spot to paste (or type) right there. Long-press text to drag it; drag its corner to resize the box and the text re-fits. Text stays sharp when zoomed and in PDF exports.
+- **Text:** tap **T** and type straight onto the page with the keyboard (the box starts below what's already on the page and spans it, and the page moves up so the keyboard never covers your typing). Paste as anywhere else: long-press the box, or use the keyboard's clipboard. A− / A+ change the size; tap outside or **Done** when finished. Long-press an empty spot to start typing there. Tap text to edit it; long-press it to drag it or drag its corner to make it wider or narrower. Text stays sharp when zoomed and in PDF exports.
 - Everything is saved as you draw.
 
 ### Sharing between devices

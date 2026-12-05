@@ -230,9 +230,9 @@ class SketchStore private constructor(context: Context) : SQLiteOpenHelper(conte
 
     private val itemCols = "id, page, kind, asset, source_page, x, y, w, h, created, time, deleted"
 
-    /** What's placed on a page, bottom first: document pages, then pictures in the order added. */
+    /** What's placed on a page, bottom first: document pages, then pictures and text in the order added. */
     fun items(id: String, page: Int): List<SketchItem> = readableDatabase.rawQuery(
-        "SELECT $itemCols FROM items WHERE book = ? AND page = ? AND deleted = 0 ORDER BY kind DESC, created, id", arrayOf(id, "$page")
+        "SELECT $itemCols FROM items WHERE book = ? AND page = ? AND deleted = 0 ORDER BY (kind = 1) DESC, created, id", arrayOf(id, "$page")
     ).use { c -> buildList { while (c.moveToNext()) add(item(c, id)) } }
 
     private fun putItem(db: SQLiteDatabase, book: String, it: SketchItem, conflict: Int) = db.insertWithOnConflict("items", null, ContentValues().apply {
