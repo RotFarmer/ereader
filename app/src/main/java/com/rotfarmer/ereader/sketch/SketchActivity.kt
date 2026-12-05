@@ -472,11 +472,13 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
                 text("Typing")
                 action("A−") { resizeTyping(up = false) }
                 action("A+") { resizeTyping(up = true) }
-                action("Done", filled = true) { finishTyping() }
+                action("Done", filled = true) { finishTyping(select = true) }
             }
             sel != null && sel.kind == SketchItem.TEXT -> {
-                text("Drag to move · drag the corner to resize")
+                text("Drag to move · corner: size · sides: width")
                 action("Edit") { view.selected?.let { startTyping(it) } }
+                action("A−") { resizeSelected(up = false) }
+                action("A+") { resizeSelected(up = true) }
                 action("Remove") { view.selected?.let(::removeItem) }
                 action("Done", filled = true) { view.select(null); refreshBar() }
             }
@@ -674,7 +676,23 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
     }
 
     /** Puts the typed text on the page (or removes a box that was emptied). */
-    private fun finishTyping() {
+    /** A selected text box one size step up or down, keeping its width. */
+    private fun resizeSelected(up: Boolean) {
+        val item = view.selected ?: return
+        if (item.kind != SketchItem.TEXT) return
+        val face = view.textFace ?: return
+        val words = texts[item.asset] ?: return
+        val size = SketchText.step(item.textSize, up)
+        if (Math.round(size * 1000) == item.sourcePage) return
+        val after = item.copy(sourcePage = Math.round(size * 1000), h = SketchText.height(words, face, size, item.w))
+        view.setItems(view.pageItems.map { if (it.id == item.id) after else it })
+        view.select(after)
+        onItemChanged(item, after)
+        refreshBar()
+    }
+
+    /** Puts the typed text on the page; with [select], the box stays selected to move or resize it. */
+    private fun finishTyping(select: Boolean = false) {
         val t = typing ?: return
         val ed = editor
         typing = null; editor = null
@@ -688,7 +706,10 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         val face = view.textFace ?: return
         val old = t.existing
         if (words.isBlank()) { if (old != null && view.page == t.page) removeItem(old); return }
-        if (old != null && texts[old.asset] == words && Math.round(old.textSize * 1000) == Math.round(t.size * 1000)) return
+        if (old != null && texts[old.asset] == words && Math.round(old.textSize * 1000) == Math.round(t.size * 1000)) {
+            if (select && view.page == t.page) { view.pageItems.firstOrNull { it.id == old.id }?.let { view.select(it) }; refreshBar() }
+            return
+        }
         hasImports = true
         scope.launch {
             val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, words) }
@@ -698,13 +719,19 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
             view.setTexts(synchronized(texts) { HashMap(texts) })
             if (old != null) {
                 val after = old.copy(asset = asset, sourcePage = size, h = h)
-                if (view.page == t.page) view.setItems(view.pageItems.map { if (it.id == old.id) after else it })
+                if (view.page == t.page) {
+                    view.setItems(view.pageItems.map { if (it.id == old.id) after else it })
+                    if (select) { view.select(after); refreshBar() }
+                }
                 record(t.page, Op(emptyList(), emptyList(), moved = old to after))
                 save { store.moveItem(bookId, after) }
             } else {
                 val now = System.currentTimeMillis()
                 val item = SketchItem(SketchStore.newStrokeId(), t.page, SketchItem.TEXT, asset, size, t.x, t.y, t.w, h, now, now)
-                if (view.page == t.page) view.setItems(view.pageItems + item)
+                if (view.page == t.page) {
+                    view.setItems(view.pageItems + item)
+                    if (select) { view.select(item); refreshBar() }
+                }
                 record(t.page, Op(emptyList(), emptyList(), itemsAdded = listOf(item)))
                 save { store.addItems(bookId, listOf(item)) }
             }

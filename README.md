@@ -73,10 +73,11 @@ Library → **Sketchbooks** → **+** → **New sketchbook**. A sketchbook has 3
 - **Draw** with the S Pen using the same pens as the reader; hold the S Pen button (or pick the eraser) to erase. Undo and redo are on the pen toolbar.
 - **Pages:** swipe with a finger, use the arrows, or tap the page number to jump to a page or to any page you've drawn on. Pinch to zoom.
 - **Import** (picture button in the top bar):
-  - **Pictures** (JPG, PNG, WebP, HEIC) land on the current page, ready to move and resize. Long-press a picture with a finger to select it again: drag to move, drag the corner to resize, or remove it.
+  - **Pictures** (JPG, PNG, WebP, HEIC) land on the current page, ready to move and resize. Tap a picture to select it again: drag to move, drag the corner to resize, or remove it.
   - **Documents** (PDF, EPUB, MOBI, Word, text): choose which pages. Each becomes a sketchbook page you can write on, placed on empty pages from where you are, so nothing you've drawn moves. Books and Word files are laid out into pages first. Long-press a document page (a little longer) to remove it, or the whole document.
   - Imported files travel with the sketchbook when it syncs or is sent as a copy.
-- **Text:** tap **T** and type straight onto the page with the keyboard (the box starts below what's already on the page and spans it, and the page moves up so the keyboard never covers your typing). Paste as anywhere else: long-press the box, or use the keyboard's clipboard. A− / A+ change the size; tap outside or **Done** when finished. Long-press an empty spot to start typing there. Tap text to edit it; long-press it to drag it or drag its corner to make it wider or narrower. Text stays sharp when zoomed and in PDF exports.
+- **Text:** tap **T** and type straight onto the page with the keyboard (the box starts below what's already on the page and spans it, and the page moves up so the keyboard never covers your typing). Paste as anywhere else: long-press the box, or use the keyboard's clipboard. A− / A+ change the size; **Done** finishes and leaves the box selected. Long-press an empty spot to start typing there.
+- **Moving and resizing:** tap a text box or picture to select it, then drag it to move it. Drag the round corner handle to make it bigger or smaller (text scales with it); drag a text box's side handles to make it wider or narrower (the words re-wrap). Tap selected text again to edit it.
 - Everything is saved as you draw.
 
 ### Sharing between devices

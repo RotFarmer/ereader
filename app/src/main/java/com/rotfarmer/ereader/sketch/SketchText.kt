@@ -19,6 +19,8 @@ object SketchText {
     /** Sizes A− and A+ step through, as fractions of the page width (about 8 to 33 pt on A4). */
     val SIZES = floatArrayOf(0.014f, 0.017f, 0.021f, 0.026f, 0.033f, 0.042f, 0.055f)
     const val DEFAULT_SIZE = 0.021f
+    /** Largest text a box can be scaled to by its corner (a big heading). */
+    const val MAX_SIZE = 0.15f
     /** Line spacing, the same on the page and while typing. */
     const val SPACING = 1.18f
 

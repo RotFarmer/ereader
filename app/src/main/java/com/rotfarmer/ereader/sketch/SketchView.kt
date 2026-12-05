@@ -68,7 +68,8 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private var texts: Map<String, String> = emptyMap()
     var textFace: android.graphics.Typeface? = null
     var selected: SketchItem? = null; private set
-    private var dragMode = 0 // 1 move, 2 resize
+    /** 1 move, 2 corner (pictures and text scale), 3 right side, 4 left side (text: width only). */
+    private var dragMode = 0
     private var dragStart: SketchItem? = null
     private var pressCandidate: SketchItem? = null
     private var pressDocument: SketchItem? = null
@@ -267,24 +268,54 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
     private fun itemRect(it: SketchItem) = android.graphics.RectF(
         originX + it.x * scale, originY + it.y * scale, originX + (it.x + it.w) * scale, originY + (it.y + it.h) * scale)
 
+    /** Where a finger counts as touching an item: text boxes get a margin, since a line of text is thin. */
+    private fun hitRect(it: SketchItem) = itemRect(it).apply { if (it.kind == SketchItem.TEXT) inset(-dp(12f), -dp(12f)) }
+
     private fun drawSelection(c: Canvas, it: SketchItem) {
         val r = itemRect(it)
-        selectPaint.color = if (dark) 0xFF8FB8FF.toInt() else 0xFF2F5DB8.toInt()
+        val accent = if (dark) 0xFF8FB8FF.toInt() else 0xFF2F5DB8.toInt()
+        selectPaint.color = accent
         selectPaint.strokeWidth = dp(2f)
         selectPaint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(dp(6f), dp(4f)), 0f)
         selectPaint.style = Paint.Style.STROKE
+        if (it.kind == SketchItem.TEXT) r.inset(-dp(6f), -dp(6f))
         c.drawRect(r, selectPaint)
         selectPaint.pathEffect = null
         if (it.kind == SketchItem.DOCUMENT) return
         selectPaint.style = Paint.Style.FILL
-        c.drawCircle(r.right, r.bottom, dp(9f), selectPaint)
+        // Corner: make the whole thing bigger or smaller.
+        c.drawCircle(r.right, r.bottom, dp(10f), selectPaint)
         selectPaint.color = SketchRender.paperColor(dark)
-        c.drawCircle(r.right, r.bottom, dp(4f), selectPaint)
+        c.drawCircle(r.right, r.bottom, dp(4.5f), selectPaint)
+        if (it.kind == SketchItem.TEXT) {
+            // Sides: make a text box wider or narrower (the words re-wrap).
+            val cy = r.centerY()
+            for (x in floatArrayOf(r.left, r.right)) {
+                selectPaint.color = accent
+                c.drawRoundRect(x - dp(5f), cy - dp(14f), x + dp(5f), cy + dp(14f), dp(5f), dp(5f), selectPaint)
+                selectPaint.color = SketchRender.paperColor(dark)
+                c.drawRoundRect(x - dp(1.5f), cy - dp(8f), x + dp(1.5f), cy + dp(8f), dp(1.5f), dp(1.5f), selectPaint)
+            }
+        }
     }
 
+    private fun selectionRect(it: SketchItem) = itemRect(it).apply { if (it.kind == SketchItem.TEXT) inset(-dp(6f), -dp(6f)) }
+
     private fun onHandle(it: SketchItem, x: Float, y: Float): Boolean {
-        val r = itemRect(it)
+        val r = selectionRect(it)
         return hypot(x - r.right, y - r.bottom) < dp(28f)
+    }
+
+    /** -1 or +1 when touching a text box's left or right side handle, else 0. */
+    private fun onSide(it: SketchItem, x: Float, y: Float): Int {
+        if (it.kind != SketchItem.TEXT) return 0
+        val r = selectionRect(it)
+        if (abs(y - r.centerY()) > max(dp(28f), r.height() / 2)) return 0
+        return when {
+            abs(x - r.left) < dp(22f) -> -1
+            abs(x - r.right) < dp(22f) -> 1
+            else -> 0
+        }
     }
 
     /** Moves or resizes the selected item with the finger, live. */
@@ -294,9 +325,16 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val text = if (start.kind == SketchItem.TEXT) texts[start.asset] else null
         val face = textFace
         val next = if (dragMode == 2 && text != null && face != null) {
-            // A text box gets wider or narrower and its words re-wrap.
-            val w = (start.w + dx).coerceIn(0.1f, 1.2f)
-            start.copy(w = w, h = SketchText.height(text, face, start.textSize, w))
+            // Corner: the whole block scales, words and box together.
+            val k = ((start.w + dx) / start.w).coerceIn(SketchText.SIZES.first() * 0.7f / start.textSize, SketchText.MAX_SIZE / start.textSize)
+            val size = Math.round(start.textSize * k * 1000)
+            val w = (start.w * k).coerceIn(0.05f, 1.5f)
+            start.copy(w = w, sourcePage = size, h = SketchText.height(text, face, size / 1000f, w))
+        } else if ((dragMode == 3 || dragMode == 4) && text != null && face != null) {
+            // Side: wider or narrower at the same size; the words re-wrap.
+            val (x, w) = if (dragMode == 3) start.x to (start.w + dx).coerceIn(0.08f, 1.5f)
+                else (start.x + dx).coerceAtMost(start.x + start.w - 0.08f).let { nx -> nx to (start.x + start.w - nx) }
+            start.copy(x = x, w = w, h = SketchText.height(text, face, start.textSize, w))
         } else if (dragMode == 2) {
             val w = (start.w + dx).coerceIn(0.05f, 3f)
             start.copy(w = w, h = w * start.h / start.w)
@@ -312,7 +350,7 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val start = dragStart
         val now = selected
         if (start != null && now != null && dragMode != 0) {
-            if (commit && (now.x != start.x || now.y != start.y || now.w != start.w || now.h != start.h)) listener?.onItemChanged(start, now)
+            if (commit && now != start) listener?.onItemChanged(start, now)
             else if (!commit) { items = items.map { if (it.id == start.id) start else it }; selected = start; contentChanged() }
         }
         dragMode = 0; dragStart = null
@@ -418,16 +456,18 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
                 if (fIgnore) return true
                 val sel = selected
                 if (sel != null) {
-                    // Drag the selected picture or its corner; touching elsewhere lets it go.
+                    // Drag the selected item, its corner or (text) its sides; touching elsewhere lets it go.
+                    val side = onSide(sel, e.x, e.y)
                     when {
                         sel.kind != SketchItem.DOCUMENT && onHandle(sel, e.x, e.y) -> { dragMode = 2; dragStart = sel; pressConsumed = true; return true }
-                        sel.kind != SketchItem.DOCUMENT && itemRect(sel).contains(e.x, e.y) -> { dragMode = 1; dragStart = sel; pressConsumed = true; return true }
+                        side != 0 -> { dragMode = if (side > 0) 3 else 4; dragStart = sel; pressConsumed = true; return true }
+                        sel.kind != SketchItem.DOCUMENT && hitRect(sel).contains(e.x, e.y) -> { dragMode = 1; dragStart = sel; pressConsumed = true; return true }
                         else -> { select(null); listener?.onItemSelected(null) }
                     }
                 }
                 // Long-press a picture or text to select it; anywhere else on the page (a document page
                 // included) offers to paste or type text, and to select the document page.
-                pressCandidate = items.lastOrNull { it.kind != SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
+                pressCandidate = items.lastOrNull { it.kind != SketchItem.DOCUMENT && hitRect(it).contains(e.x, e.y) }
                 pressDocument = items.lastOrNull { it.kind == SketchItem.DOCUMENT && itemRect(it).contains(e.x, e.y) }
                 val onPage = e.x in originX..(originX + scale) && e.y in originY..(originY + scale * SketchFile.ASPECT)
                 // An empty spot needs a longer, deliberate hold, never while finger-drawing or just after the pen was used.
@@ -468,10 +508,17 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
-                if (dragMode != 0) { endDrag(commit = true); fActive = false; return true }
-                if (fActive && !fIgnore && !fMulti && !pinched && !pressConsumed && hypot(e.x - fDownX, e.y - fDownY) < slop && e.eventTime - fDownTime < 350) {
-                    val t = items.lastOrNull { it.kind == SketchItem.TEXT && itemRect(it).contains(e.x, e.y) }
-                    if (t != null) { fActive = false; listener?.onTextTapped(t); return true }
+                val tap = hypot(e.x - fDownX, e.y - fDownY) < slop && e.eventTime - fDownTime < 350
+                if (dragMode != 0) {
+                    val sel = selected
+                    // A tap (not a drag) on selected text: type in it.
+                    if (tap && dragMode == 1 && sel != null && sel.kind == SketchItem.TEXT) { endDrag(commit = false); fActive = false; listener?.onTextTapped(sel); return true }
+                    endDrag(commit = true); fActive = false; return true
+                }
+                if (fActive && !fIgnore && !fMulti && !pinched && !pressConsumed && tap) {
+                    // A tap on a picture or text box selects it.
+                    val hit = items.lastOrNull { it.kind != SketchItem.DOCUMENT && hitRect(it).contains(e.x, e.y) }
+                    if (hit != null) { fActive = false; select(hit); listener?.onItemSelected(hit); return true }
                 }
                 if (fActive && !fIgnore && !fMulti && !pinched && !pressConsumed && zoom <= 1.01f) {
                     val dx = e.x - fDownX; val dy = e.y - fDownY
