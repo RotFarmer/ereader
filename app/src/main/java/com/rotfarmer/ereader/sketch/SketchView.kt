@@ -273,9 +273,10 @@ class SketchView(context: Context, private val settings: Settings) : View(contex
         val text = if (start.kind == SketchItem.TEXT) texts[start.asset] else null
         val face = textFace
         val next = if (dragMode == 2 && text != null && face != null) {
-            // A text box gets wider or narrower and its words re-wrap.
+            // The box takes the new size and the text re-fits it: as large as fits.
             val w = (start.w + dx).coerceIn(0.06f, 1.2f)
-            start.copy(w = w, h = SketchText.height(text, face, start.textSize, w))
+            val h = (start.h + dy).coerceIn(0.03f, 2f)
+            start.copy(w = w, h = h, sourcePage = Math.round(SketchText.fit(text, face, w, h, SketchText.MAX_SIZE) * 1000))
         } else if (dragMode == 2) {
             val w = (start.w + dx).coerceIn(0.05f, 3f)
             start.copy(w = w, h = w * start.h / start.w)

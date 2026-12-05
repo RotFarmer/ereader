@@ -209,7 +209,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
             setOnClickListener { settings.sketchToolbarVisible = !settings.sketchToolbarVisible; buildToolbar() }
         }
         topBar.addView(penBtn)
-        topBar.addView(IconButton(this, Icons.TEXT, ui).apply { contentDescription = "Paste or type text"; setOnClickListener { newText(null) } })
+        topBar.addView(IconButton(this, Icons.TEXT, ui).apply { contentDescription = "Paste or type text"; setOnClickListener { newText() } })
         topBar.addView(IconButton(this, ICON_IMPORT, ui).apply { contentDescription = "Import a picture or document"; setOnClickListener { pickImport() } })
         topBar.addView(IconButton(this, Icons.SHARE, ui).apply { contentDescription = "Share and sync"; setOnClickListener { showShare(this) } })
         topBar.addView(IconButton(this, Icons.MORE, ui).apply { contentDescription = "More"; setOnClickListener { showMore(this) } })
@@ -436,7 +436,7 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         when {
             imp != null -> { text(imp.first); action("Cancel") { imp.second() } }
             sel != null && sel.kind == SketchItem.TEXT -> {
-                text("Drag to move · drag the corner to change the width")
+                text("Drag to move · drag the corner to resize")
                 action("Edit") { view.selected?.let(::editText) }
                 action("Remove") { view.selected?.let(::removeItem) }
                 action("Done", filled = true) { view.select(null); refreshBar() }
@@ -510,93 +510,133 @@ class SketchActivity : Activity(), SketchView.Listener, PenToolbar.Callbacks {
         fun row(t: String, f: () -> Unit) = c.addView(label(this, t, ui, 15.5f).apply {
             setPadding(dp(14), dp(12), dp(24), dp(12)); setOnClickListener { popups.dismissAll(); f() }
         })
-        if (clip != null) row("Paste text here") { placeText(clip, SketchText.DEFAULT_SIZE, x, y) }
-        row("Type text here…") { textDialog("", SketchText.DEFAULT_SIZE, "Text", false) { t, size, _ -> placeText(t, size, x, y) } }
+        if (clip != null) row("Paste text here") { placeText(clip, y) }
+        row("Type text here…") { typeText("", "Text", "Place") { placeText(it, y) } }
         if (document != null) row("Select the document page") { view.select(document); refreshBar() }
         popups.show(c, RectF(screenX, screenY, screenX, screenY), below = true, maxWidthDp = 280)
     }
 
-    /** The T button: a text box, ready with what's on the clipboard (typing replaces it). */
-    private fun newText(at: android.graphics.PointF?) {
-        val clip = clipboardText() ?: ""
-        textDialog(clip, SketchText.DEFAULT_SIZE, if (clip.isEmpty()) "Text" else "Paste text", allowPages = true) { t, size, asPages ->
-            if (asPages) placeTextAsPages(t) else placeText(t, size, at?.x, at?.y)
-        }
+    /** The T button: pastes what's on the clipboard straight onto the page, or asks for text to type. */
+    private fun newText() {
+        val clip = clipboardText()
+        if (clip != null) placeText(clip, null) else typeText("", "Text", "Place") { placeText(it, null) }
     }
 
-    /** Write or edit text: the words, their size, and (for new text) whether long text gets pages of its own. */
-    private fun textDialog(initial: String, size: Int, titleText: String, allowPages: Boolean, done: (String, Int, Boolean) -> Unit) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+    /** A plain box to type (or edit) text in: just the words; the size takes care of itself. */
+    private fun typeText(initial: String, titleText: String, action: String, done: (String) -> Unit) {
         val input = EditText(this).apply {
-            setText(initial); selectAll()
+            setText(initial); setSelection(initial.length)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            minLines = 4; maxLines = 10; gravity = Gravity.TOP or Gravity.START; textSize = 16f
+            minLines = 4; maxLines = 12; gravity = Gravity.TOP or Gravity.START; textSize = 16f
             setTextColor(ui.fg); setHintTextColor(ui.muted); hint = "Type or paste text"
         }
-        box.addView(input, LinearLayout.LayoutParams(-1, -2))
-        var chosen = SketchText.SIZES.indexOf(size).coerceAtLeast(0)
-        box.addView(sectionTitle(this, "Size", ui))
-        box.addView(Segmented(this, SketchText.SIZE_NAMES, chosen, ui) { chosen = it })
-        var asPages = allowPages && initial.length > 1500
-        if (allowPages) box.addView(toggleRow(this, "On pages of their own", "For long text: laid out like a document you can write on", asPages, ui) { asPages = it })
-        dialog(this, settings.dark).setTitle(titleText).setView(android.widget.ScrollView(this).apply { addView(box) })
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton(if (initial.isEmpty() || allowPages) "Place" else "Save") { _, _ ->
-                val t = input.text.toString().trimEnd()
-                if (t.isNotBlank()) done(t, SketchText.SIZES[chosen], asPages)
-            }.show()
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
+        dialog(this, settings.dark).setTitle(titleText).setView(box).setNegativeButton("Cancel", null)
+            .setPositiveButton(action) { _, _ -> val t = input.text.toString().trimEnd(); if (t.isNotBlank()) done(t) }
+            .show()
+        input.requestFocus()
     }
 
-    /** A new text box at ([x], [y]) in page units, or near the top of the page. */
-    private fun placeText(text: String, size: Int, x: Float?, y: Float?) {
+    /** Where new text can start on this page: below whatever is on it already, or null if it's full. */
+    private fun freeTop(): Float? {
+        var bottom = -1f
+        for (s in view.pageStrokes) bottom = maxOf(bottom, s.bounds.bottom + s.width)
+        for (it in view.pageItems) bottom = maxOf(bottom, it.y + it.h)
+        val top = if (bottom < 0f) SketchText.MARGIN else maxOf(SketchText.MARGIN, bottom + 0.03f)
+        return if (SketchFile.ASPECT - SketchText.MARGIN - top >= 0.15f) top else null
+    }
+
+    /**
+     * Lays [text] across the page between the margins, starting at [atY] (or below what's on the
+     * page), as large as fits comfortably. Text too long for that space continues, at a reading
+     * size, on the next empty pages.
+     */
+    private fun placeText(text: String, atY: Float?) {
         val face = view.textFace ?: return
         hasImports = true
-        val page = view.page
-        val s = size / 1000f
-        // Short notes get a box that fits them; longer text wraps at most of the page width.
-        val w = (SketchText.naturalWidth(text, face, s) + 0.01f).coerceIn(0.12f, 0.76f)
-        val left = (x ?: 0.12f).coerceIn(0.02f, maxOf(0.02f, 0.98f - w))
-        val top = (y ?: 0.12f).coerceIn(0.02f, SketchFile.ASPECT - 0.05f)
-        val h = SketchText.height(text, face, s, w)
+        val here = view.page
+        val w = 1f - 2 * SketchText.MARGIN
+        val bottom = SketchFile.ASPECT - SketchText.MARGIN
+        val firstTop = atY?.coerceIn(SketchText.MARGIN / 2, bottom - 0.05f) ?: freeTop()
         scope.launch {
-            val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, text) }
-            texts[asset] = text
-            val now = System.currentTimeMillis()
-            val item = SketchItem(SketchStore.newStrokeId(), page, SketchItem.TEXT, asset, size, left, top, w, h, now, now)
-            if (view.page != page) return@launch
+            val words = HashMap<String, String>()
+            val placed = withContext(SketchStore.io) {
+                val book = store.get(bookId) ?: return@withContext null
+                var pages = book.pages
+                /** The next page after [after] with nothing on it (adding pages at the end if needed). */
+                fun nextFree(after: Int): Int {
+                    var p = after + 1
+                    while (p < pages && !store.pagesFree(bookId, p, 1)) p++
+                    if (p >= pages) {
+                        if (p >= SketchFile.MAX_PAGES) return -1
+                        store.addPages(bookId, p + 1 - pages); pages = p + 1
+                    }
+                    return p
+                }
+                var page = here
+                var top = firstTop ?: SketchText.MARGIN
+                if (firstTop == null) page = nextFree(here)
+                if (page < 0) return@withContext emptyList<SketchItem>()
+                val now = System.currentTimeMillis()
+                fun item(p: Int, t: Float, piece: String, size: Float, h: Float): SketchItem {
+                    val asset = SketchAssets.storeText(store, piece)
+                    words[asset] = piece
+                    return SketchItem(SketchStore.newStrokeId(), p, SketchItem.TEXT, asset, Math.round(size * 1000), SketchText.MARGIN, t, w, h, now, now)
+                }
+                val out = ArrayList<SketchItem>()
+                // Everything on this page, if it can be read comfortably there…
+                val size = SketchText.fit(text, face, w, bottom - top, SketchText.AUTO_MAX)
+                if (size >= 0.016f) {
+                    out += item(page, top, text, size, SketchText.height(text, face, size, w))
+                } else {
+                    // …otherwise page after page at a reading size.
+                    var rest = text
+                    while (rest.isNotEmpty() && out.size < 500) {
+                        val (part, more) = SketchText.split(rest, face, SketchText.FLOW_SIZE, w, bottom - top)
+                        out += item(page, top, part, SketchText.FLOW_SIZE, SketchText.height(part, face, SketchText.FLOW_SIZE, w))
+                        rest = more
+                        if (rest.isEmpty()) break
+                        page = nextFree(page); top = SketchText.MARGIN
+                        if (page < 0) break
+                    }
+                }
+                store.addItems(bookId, out)
+                out
+            } ?: return@launch
+            if (placed.isEmpty()) { toast("This sketchbook is full"); return@launch }
+            book = withContext(SketchStore.io) { store.get(bookId) }
+            texts.putAll(words)
             view.setTexts(HashMap(texts))
-            view.setItems(view.pageItems + item)
-            record(page, Op(emptyList(), emptyList(), itemsAdded = listOf(item)))
-            save { store.addItems(bookId, listOf(item)) }
+            for (it in placed) record(it.page, Op(emptyList(), emptyList(), itemsAdded = listOf(it)))
             syncLater()
-            view.select(item); refreshBar()
-            if (top + h > SketchFile.ASPECT) toast("The text runs past the bottom of the page. Drag the corner to make it wider, or paste it on pages of its own.")
-        }
-    }
-
-    private fun placeTextAsPages(text: String) {
-        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
-        val stop = { cancelled.set(true); importing = null; refreshBar() }
-        importing = "Laying out the text…" to stop; refreshBar()
-        scope.launch {
-            val doc = try { withContext(Dispatchers.IO) { SketchAssets.prepareText(app, text, { cancelled.get() }) { } } }
-            catch (e: CancellationException) { if (!cancelled.get()) throw e; null }
-            catch (e: Exception) { if (!cancelled.get()) toast(e.message ?: "Couldn't lay out the text"); null }
-            if (importing?.second === stop) importing = null
-            refreshBar()
-            if (doc != null && !cancelled.get()) placeDocument(doc, doc.pageSizes.indices.toList())
+            val first = placed.first()
+            if (first.page == view.page) {
+                view.setItems(view.pageItems + placed.filter { it.page == view.page })
+                view.select(first); refreshBar()
+            } else showPage(first.page)
+            updateTitle()
+            val last = placed.last().page
+            when {
+                first.page != here && last == first.page -> toast("No room on this page, so it's on page ${first.page + 1}")
+                last != first.page -> toast("Continues on ${if (placed.size == 2) "page ${last + 1}" else "pages ${placed[1].page + 1}–${last + 1}"}")
+            }
         }
     }
 
     private fun editText(item: SketchItem) {
         val old = texts[item.asset] ?: return
-        textDialog(old, item.sourcePage, "Edit text", allowPages = false) { t, size, _ ->
-            val face = view.textFace ?: return@textDialog
+        typeText(old, "Edit text", "Save") { t ->
+            val face = view.textFace ?: return@typeText
             val page = view.page
             scope.launch {
                 val asset = withContext(SketchStore.io) { SketchAssets.storeText(store, t) }
                 texts[asset] = t
-                val after = item.copy(asset = asset, sourcePage = size, h = SketchText.height(t, face, size / 1000f, item.w))
+                // Same size; the box grows or shrinks with the words, and shrinks the text if it would run off the page.
+                var size = item.textSize
+                var h = SketchText.height(t, face, size, item.w)
+                val room = SketchFile.ASPECT - item.y
+                if (h > room) { size = SketchText.fit(t, face, item.w, room, size); h = SketchText.height(t, face, size, item.w) }
+                val after = item.copy(asset = asset, sourcePage = Math.round(size * 1000), h = h)
                 view.setTexts(HashMap(texts))
                 view.setItems(view.pageItems.map { if (it.id == item.id) after else it })
                 view.select(after); refreshBar()

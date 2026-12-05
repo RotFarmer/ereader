@@ -90,17 +90,6 @@ object SketchAssets {
         return Prepared.Document(store(store, pdf, "pdf"), title, sizes)
     }
 
-    /** Pasted text too long for a text box, laid out as pages of its own (like an imported text file). */
-    fun prepareText(context: Context, text: String, cancel: () -> Boolean, progress: (String) -> Unit): Prepared.Document {
-        val store = SketchStore.of(context)
-        val title = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: "Pasted text"
-        val out = File.createTempFile("layout-", ".pdf", context.cacheDir)
-        try {
-            layout(context, TextParser.parseString(text, title), out, cancel, progress)
-            return document(store, out, title)
-        } finally { out.delete() }
-    }
-
     /** Stores a text box's words as a small UTF-8 file named by its SHA-256. */
     fun storeText(store: SketchStore, text: String): String {
         val tmp = File.createTempFile("text-", ".tmp", store.assetsDir)

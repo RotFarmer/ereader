@@ -8,16 +8,25 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import com.rotfarmer.ereader.ink.InkColors
 import com.rotfarmer.ereader.render.Fonts
+import kotlin.math.floor
 
 /**
- * Text boxes on a sketchbook page, in the reader's font. Sizes are fractions of the page width, so
- * text looks the same on every screen and device, and stays sharp when zoomed or exported.
+ * Text on a sketchbook page, in the reader's font. Text sizes itself to its box: as large as fits,
+ * within comfortable limits. Sizes are fractions of the page width, so text looks the same on
+ * every screen and device, and stays sharp when zoomed or exported.
  */
 object SketchText {
-    /** Sizes offered, in thousandths of the page width (about 9, 12, 16 and 24 pt on A4). */
-    val SIZES = intArrayOf(16, 21, 28, 42)
-    val SIZE_NAMES = listOf("Small", "Medium", "Large", "Title")
-    const val DEFAULT_SIZE = 21
+    /** Page margin used when text is laid across the page. */
+    const val MARGIN = 0.08f
+    /** Smallest text drawn (about 7 pt on A4). */
+    const val MIN_SIZE = 0.012f
+    /** Text placed automatically is never bigger than this (about 18 pt). */
+    const val AUTO_MAX = 0.03f
+    /** Long text that has to continue on further pages is set at this comfortable size (about 11 pt). */
+    const val FLOW_SIZE = 0.019f
+    /** A box enlarged by hand can make text up to this big (a heading). */
+    const val MAX_SIZE = 0.15f
+
     private const val INK = 0xFF1A1A1A.toInt()
     /** Measuring happens at this many pixels per page width; layout scales linearly from there. */
     private const val REF = 1000f
@@ -36,10 +45,32 @@ object SketchText {
     fun height(text: String, face: Typeface, size: Float, w: Float): Float =
         layout(text, face, size * REF, (w * REF).toInt(), INK).height / REF
 
-    /** Width, in page units, of the longest line: short notes get a box that fits them. */
-    fun naturalWidth(text: String, face: Typeface, size: Float): Float {
-        val p = paint(face, size * REF, INK)
-        return (text.lines().maxOfOrNull { p.measureText(it) } ?: 0f) / REF
+    /**
+     * The largest size, up to [max], at which [text] fits a box [w] by [h] (page units), rounded
+     * down to the thousandths the size is stored in. [MIN_SIZE] if it doesn't fit even then.
+     */
+    fun fit(text: String, face: Typeface, w: Float, h: Float, max: Float): Float {
+        if (height(text, face, max, w) <= h) return floor(max * 1000f) / 1000f
+        var lo = MIN_SIZE
+        var hi = max
+        repeat(10) {
+            val mid = (lo + hi) / 2
+            if (height(text, face, mid, w) <= h) lo = mid else hi = mid
+        }
+        return floor(lo * 1000f).coerceAtLeast(MIN_SIZE * 1000f) / 1000f
+    }
+
+    /**
+     * Splits [text] into what fits a box [w] by [h] at [size] (whole lines) and what's left over,
+     * for text that continues on the next page. At least one line goes in the first part.
+     */
+    fun split(text: String, face: Typeface, size: Float, w: Float, h: Float): Pair<String, String> {
+        val l = layout(text, face, size * REF, (w * REF).toInt(), INK)
+        var last = 0
+        while (last + 1 < l.lineCount && l.getLineBottom(last + 1) <= h * REF) last++
+        val end = l.getLineEnd(last)
+        if (end >= text.length) return text to ""
+        return text.substring(0, end).trimEnd() to text.substring(end).trimStart()
     }
 
     /** Draws a text item on a page [w] pixels wide (dark ink, light in dark mode like pen ink). */
